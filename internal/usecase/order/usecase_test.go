@@ -20,9 +20,9 @@ func TestUseCaseCreateSetsDefaultsAndSendsNotification(t *testing.T) {
 			return order, nil
 		},
 	}
-	notifier := &mockNotifier{}
+	publisher := &mockPublisher{}
 
-	uc := New(repo, notifier, logger.Nop{}).(*useCase)
+	uc := New(repo, publisher, logger.Nop{}).(*useCase)
 	uc.now = func() time.Time { return now }
 
 	created, err := uc.Create(context.Background(), CreateOrder{
@@ -47,8 +47,11 @@ func TestUseCaseCreateSetsDefaultsAndSendsNotification(t *testing.T) {
 	if created.ClientName != "John Doe" {
 		t.Fatalf("Create() client name = %q, want %q", created.ClientName, "John Doe")
 	}
-	if !notifier.createdCalled {
-		t.Fatal("NotifyOrderCreated() was not called")
+	if len(publisher.published) != 1 {
+		t.Fatalf("Publish() calls = %d, want 1", len(publisher.published))
+	}
+	if _, ok := publisher.published[0].(domainorder.OrderCreatedEvent); !ok {
+		t.Fatalf("Publish() event type = %T, want %T", publisher.published[0], domainorder.OrderCreatedEvent{})
 	}
 }
 
@@ -73,14 +76,14 @@ func TestUseCaseUpdateStatusRejectsInvalidTransition(t *testing.T) {
 			return domainorder.Order{}, nil
 		},
 	}
-	notifier := &mockNotifier{
-		statusChangedFn: func(context.Context, domainorder.Order) error {
-			t.Fatal("NotifyStatusChanged() should not be called for invalid transition")
+	publisher := &mockPublisher{
+		publishFn: func(context.Context, domainorder.Event) error {
+			t.Fatal("Publish() should not be called for invalid transition")
 			return nil
 		},
 	}
 
-	uc := New(repo, notifier, logger.Nop{})
+	uc := New(repo, publisher, logger.Nop{})
 	_, err := uc.UpdateStatus(context.Background(), UpdateOrderStatus{
 		OrderID: 1,
 		Status:  domainorder.StatusReady,
@@ -118,9 +121,9 @@ func TestUseCaseUpdateStatusPersistsAndNotifies(t *testing.T) {
 			return order, nil
 		},
 	}
-	notifier := &mockNotifier{}
+	publisher := &mockPublisher{}
 
-	uc := New(repo, notifier, logger.Nop{}).(*useCase)
+	uc := New(repo, publisher, logger.Nop{}).(*useCase)
 	uc.now = func() time.Time { return now }
 
 	updated, err := uc.UpdateStatus(context.Background(), UpdateOrderStatus{
@@ -133,8 +136,11 @@ func TestUseCaseUpdateStatusPersistsAndNotifies(t *testing.T) {
 	if updated.Status != domainorder.StatusPickedUp {
 		t.Fatalf("UpdateStatus() status = %s, want %s", updated.Status, domainorder.StatusPickedUp)
 	}
-	if !notifier.statusChangedCalled {
-		t.Fatal("NotifyStatusChanged() was not called")
+	if len(publisher.published) != 1 {
+		t.Fatalf("Publish() calls = %d, want 1", len(publisher.published))
+	}
+	if _, ok := publisher.published[0].(domainorder.OrderStatusUpdatedEvent); !ok {
+		t.Fatalf("Publish() event type = %T, want %T", publisher.published[0], domainorder.OrderStatusUpdatedEvent{})
 	}
 }
 
@@ -160,6 +166,38 @@ func TestUseCaseListNormalizesLimit(t *testing.T) {
 	}
 	if len(orders) != 1 {
 		t.Fatalf("List() len = %d, want 1", len(orders))
+	}
+}
+
+func TestUseCaseFindStuckReturnsInProgressOrdersOlderThanThreshold(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 3, 31, 15, 0, 0, 0, time.UTC)
+	repo := &mockRepository{
+		listFn: func(_ context.Context, filter domainorder.ListFilter) ([]domainorder.Order, error) {
+			if filter.Status == nil || *filter.Status != domainorder.StatusInProgress {
+				t.Fatalf("FindStuck() status filter = %v, want %s", filter.Status, domainorder.StatusInProgress)
+			}
+			if filter.UpdatedBefore == nil {
+				t.Fatal("FindStuck() expected UpdatedBefore to be set")
+			}
+			want := now.Add(-2 * time.Hour)
+			if !filter.UpdatedBefore.Equal(want) {
+				t.Fatalf("FindStuck() updatedBefore = %v, want %v", *filter.UpdatedBefore, want)
+			}
+			return []domainorder.Order{{ID: 42, Status: domainorder.StatusInProgress}}, nil
+		},
+	}
+
+	uc := New(repo, nil, logger.Nop{}).(*useCase)
+	uc.now = func() time.Time { return now }
+
+	orders, err := uc.FindStuck(context.Background(), FindStuckOrders{OlderThan: 2 * time.Hour})
+	if err != nil {
+		t.Fatalf("FindStuck() error = %v", err)
+	}
+	if len(orders) != 1 || orders[0].ID != 42 {
+		t.Fatalf("FindStuck() = %+v, want one order with ID 42", orders)
 	}
 }
 
@@ -198,21 +236,15 @@ func (m *mockRepository) Update(ctx context.Context, order domainorder.Order) (d
 	return m.updateFn(ctx, order)
 }
 
-type mockNotifier struct {
-	createdCalled       bool
-	statusChangedCalled bool
-	statusChangedFn     func(ctx context.Context, order domainorder.Order) error
+type mockPublisher struct {
+	published []domainorder.Event
+	publishFn func(ctx context.Context, event domainorder.Event) error
 }
 
-func (m *mockNotifier) NotifyOrderCreated(_ context.Context, _ domainorder.Order) error {
-	m.createdCalled = true
-	return nil
-}
-
-func (m *mockNotifier) NotifyStatusChanged(ctx context.Context, order domainorder.Order) error {
-	m.statusChangedCalled = true
-	if m.statusChangedFn == nil {
+func (m *mockPublisher) Publish(ctx context.Context, event domainorder.Event) error {
+	m.published = append(m.published, event)
+	if m.publishFn == nil {
 		return nil
 	}
-	return m.statusChangedFn(ctx, order)
+	return m.publishFn(ctx, event)
 }

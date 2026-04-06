@@ -20,6 +20,7 @@ type UseCase interface {
 	UpdateStatus(ctx context.Context, input UpdateOrderStatus) (domainorder.Order, error)
 	GetByID(ctx context.Context, id int64) (domainorder.Order, error)
 	List(ctx context.Context, input ListOrders) ([]domainorder.Order, error)
+	FindStuck(ctx context.Context, input FindStuckOrders) ([]domainorder.Order, error)
 }
 
 type CreateOrder struct {
@@ -39,33 +40,37 @@ type ListOrders struct {
 	Offset int
 }
 
+type FindStuckOrders struct {
+	OlderThan time.Duration
+}
+
 type useCase struct {
-	repo     domainorder.Repository
-	notifier domainorder.Notifier
-	logger   logger.Logger
-	now      func() time.Time
+	repo      domainorder.Repository
+	publisher domainorder.EventPublisher
+	logger    logger.Logger
+	now       func() time.Time
 }
 
 func New(
 	repo domainorder.Repository,
-	notifier domainorder.Notifier,
+	publisher domainorder.EventPublisher,
 	log logger.Logger,
 ) UseCase {
 	if repo == nil {
 		panic("order usecase: nil repository")
 	}
-	if notifier == nil {
-		notifier = noopNotifier{}
+	if publisher == nil {
+		publisher = noopPublisher{}
 	}
 	if log == nil {
 		log = logger.Nop{}
 	}
 
 	return &useCase{
-		repo:     repo,
-		notifier: notifier,
-		logger:   log,
-		now:      time.Now,
+		repo:      repo,
+		publisher: publisher,
+		logger:    log,
+		now:       time.Now,
 	}
 }
 
@@ -90,8 +95,9 @@ func (uc *useCase) Create(ctx context.Context, input CreateOrder) (domainorder.O
 		return domainorder.Order{}, fmt.Errorf("create order: %w", err)
 	}
 
-	if err := uc.notifier.NotifyOrderCreated(ctx, created); err != nil {
-		uc.logger.Warn("order created notification failed", "order_id", created.ID, "err", err)
+	if err := uc.publisher.Publish(ctx, domainorder.OrderCreatedEvent{Order: created}); err != nil {
+		uc.logger.Error("publish order created event failed", "order_id", created.ID, "err", err)
+		return domainorder.Order{}, fmt.Errorf("publish order created event: %w", err)
 	}
 
 	return created, nil
@@ -116,8 +122,9 @@ func (uc *useCase) UpdateStatus(ctx context.Context, input UpdateOrderStatus) (d
 		return domainorder.Order{}, fmt.Errorf("update order status: %w", err)
 	}
 
-	if err := uc.notifier.NotifyStatusChanged(ctx, updated); err != nil {
-		uc.logger.Warn("order status notification failed", "order_id", updated.ID, "status", updated.Status, "err", err)
+	if err := uc.publisher.Publish(ctx, domainorder.OrderStatusUpdatedEvent{Order: updated}); err != nil {
+		uc.logger.Error("publish order status event failed", "order_id", updated.ID, "status", updated.Status, "err", err)
+		return domainorder.Order{}, fmt.Errorf("publish order status updated event: %w", err)
 	}
 
 	return updated, nil
@@ -154,6 +161,25 @@ func (uc *useCase) List(ctx context.Context, input ListOrders) ([]domainorder.Or
 	return orders, nil
 }
 
+func (uc *useCase) FindStuck(ctx context.Context, input FindStuckOrders) ([]domainorder.Order, error) {
+	if input.OlderThan <= 0 {
+		return nil, fmt.Errorf("%w: older_than must be positive", domainorder.ErrInvalidData)
+	}
+
+	status := domainorder.StatusInProgress
+	updatedBefore := uc.now().UTC().Add(-input.OlderThan)
+
+	orders, err := uc.repo.List(ctx, domainorder.ListFilter{
+		Status:        &status,
+		UpdatedBefore: &updatedBefore,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("find stuck orders: %w", err)
+	}
+
+	return orders, nil
+}
+
 func normalizeLimit(limit int) int {
 	switch {
 	case limit <= 0:
@@ -165,12 +191,8 @@ func normalizeLimit(limit int) int {
 	}
 }
 
-type noopNotifier struct{}
+type noopPublisher struct{}
 
-func (noopNotifier) NotifyOrderCreated(context.Context, domainorder.Order) error {
-	return nil
-}
-
-func (noopNotifier) NotifyStatusChanged(context.Context, domainorder.Order) error {
+func (noopPublisher) Publish(context.Context, domainorder.Event) error {
 	return nil
 }

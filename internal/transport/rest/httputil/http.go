@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	domainorder "github.com/JBYERNAR/go-clean-architecture-example/internal/domain/order"
+	domainuser "github.com/JBYERNAR/go-clean-architecture-example/internal/domain/user"
 )
 
 type errorResponse struct {
@@ -52,6 +53,12 @@ func MapError(w http.ResponseWriter, err error) {
 	case errors.Is(err, domainorder.ErrInvalidTransition):
 		Error(w, http.StatusConflict, err)
 	case errors.Is(err, domainorder.ErrInvalidData):
+		Error(w, http.StatusBadRequest, err)
+	case errors.Is(err, domainuser.ErrNotFound):
+		Error(w, http.StatusNotFound, err)
+	case errors.Is(err, domainuser.ErrAlreadyExists):
+		Error(w, http.StatusConflict, err)
+	case errors.Is(err, domainuser.ErrInvalidData):
 		Error(w, http.StatusBadRequest, err)
 	default:
 		Error(w, http.StatusInternalServerError, errors.New("internal server error"))

@@ -1,10 +1,15 @@
 package order
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type ListFilter struct {
-	Limit  int
-	Offset int
+	Status        *Status
+	Limit         int
+	Offset        int
+	UpdatedBefore *time.Time
 }
 
 type Repository interface {
@@ -12,9 +17,4 @@ type Repository interface {
 	List(ctx context.Context, filter ListFilter) ([]Order, error)
 	Create(ctx context.Context, order Order) (Order, error)
 	Update(ctx context.Context, order Order) (Order, error)
-}
-
-type Notifier interface {
-	NotifyOrderCreated(ctx context.Context, order Order) error
-	NotifyStatusChanged(ctx context.Context, order Order) error
 }

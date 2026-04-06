@@ -8,24 +8,24 @@ import (
 	"github.com/JBYERNAR/go-clean-architecture-example/internal/logger"
 )
 
-type notifier struct {
+type handler struct {
 	logger logger.Logger
 }
 
-func New(log logger.Logger) domainorder.Notifier {
+func New(log logger.Logger) domainorder.EventHandler {
 	if log == nil {
 		log = logger.Nop{}
 	}
 
-	return &notifier{logger: log}
+	return &handler{logger: log}
 }
 
-func (n *notifier) NotifyOrderCreated(_ context.Context, order domainorder.Order) error {
-	n.logger.Info(fmt.Sprintf("Order #%d created for %s", order.ID, order.ClientName), "status", order.Status)
-	return nil
-}
-
-func (n *notifier) NotifyStatusChanged(_ context.Context, order domainorder.Order) error {
-	n.logger.Info(fmt.Sprintf("Order #%d is now %s", order.ID, order.Status))
+func (h *handler) Handle(_ context.Context, event domainorder.Event) error {
+	switch e := event.(type) {
+	case domainorder.OrderCreatedEvent:
+		h.logger.Info(fmt.Sprintf("Order #%d created for %s", e.Order.ID, e.Order.ClientName), "status", e.Order.Status)
+	case domainorder.OrderStatusUpdatedEvent:
+		h.logger.Info(fmt.Sprintf("Order #%d is now %s", e.Order.ID, e.Order.Status))
+	}
 	return nil
 }

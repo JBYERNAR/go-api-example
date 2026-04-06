@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
+	"time"
 
 	domainorder "github.com/JBYERNAR/go-clean-architecture-example/internal/domain/order"
 	"github.com/JBYERNAR/go-clean-architecture-example/internal/logger"
@@ -110,9 +110,8 @@ func TestHandlerListSupportsPagination(t *testing.T) {
 }
 
 func newTestServer() *http.ServeMux {
-	repo := newTestRepository()
-	notifier := stubNotifier{}
-	uc := orderuc.New(repo, notifier, logger.Nop{})
+	repo := &testRepository{}
+	uc := orderuc.New(repo, nil, logger.Nop{})
 	handler := NewHandler(uc)
 
 	mux := http.NewServeMux()
@@ -138,83 +137,74 @@ func performJSONRequest(t *testing.T, handler http.Handler, method string, path 
 	return resp
 }
 
-type stubNotifier struct{}
-
-func (stubNotifier) NotifyOrderCreated(_ context.Context, _ domainorder.Order) error {
-	return nil
-}
-
-func (stubNotifier) NotifyStatusChanged(_ context.Context, _ domainorder.Order) error {
-	return nil
-}
-
 type testRepository struct {
-	mu     sync.RWMutex
 	nextID int64
 	byID   map[int64]domainorder.Order
 	ids    []int64
 }
 
-func newTestRepository() *testRepository {
-	return &testRepository{
-		nextID: 1,
-		byID:   make(map[int64]domainorder.Order),
-	}
-}
-
 func (r *testRepository) GetByID(_ context.Context, id int64) (domainorder.Order, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	order, ok := r.byID[id]
-	if !ok {
-		return domainorder.Order{}, domainorder.ErrNotFound
+	if order, ok := r.orders()[id]; ok {
+		return order, nil
 	}
-
-	return order, nil
+	return domainorder.Order{}, domainorder.ErrNotFound
 }
 
 func (r *testRepository) List(_ context.Context, filter domainorder.ListFilter) ([]domainorder.Order, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	orders := make([]domainorder.Order, 0, len(r.ids))
+	for _, id := range r.ids {
+		order := r.byID[id]
+		if filter.Status != nil && order.Status != *filter.Status {
+			continue
+		}
+		if filter.UpdatedBefore != nil && !order.UpdatedAt.Before(*filter.UpdatedBefore) {
+			continue
+		}
+		orders = append(orders, order)
+	}
 
-	if filter.Offset >= len(r.ids) {
+	if filter.Offset >= len(orders) {
 		return []domainorder.Order{}, nil
 	}
 
-	end := filter.Offset + filter.Limit
-	if end > len(r.ids) {
-		end = len(r.ids)
+	end := len(orders)
+	if filter.Limit > 0 && filter.Offset+filter.Limit < end {
+		end = filter.Offset + filter.Limit
 	}
 
-	orders := make([]domainorder.Order, 0, end-filter.Offset)
-	for _, id := range r.ids[filter.Offset:end] {
-		orders = append(orders, r.byID[id])
-	}
-
-	return orders, nil
+	return append([]domainorder.Order(nil), orders[filter.Offset:end]...), nil
 }
 
 func (r *testRepository) Create(_ context.Context, order domainorder.Order) (domainorder.Order, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	order.ID = r.nextID
+	if r.byID == nil {
+		r.byID = make(map[int64]domainorder.Order)
+	}
 	r.nextID++
+	order.ID = r.nextID
+	if order.CreatedAt.IsZero() {
+		order.CreatedAt = time.Now().UTC()
+	}
+	if order.UpdatedAt.IsZero() {
+		order.UpdatedAt = order.CreatedAt
+	}
 	r.byID[order.ID] = order
 	r.ids = append(r.ids, order.ID)
-
 	return order, nil
 }
 
 func (r *testRepository) Update(_ context.Context, order domainorder.Order) (domainorder.Order, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if _, ok := r.byID[order.ID]; !ok {
+	if _, ok := r.orders()[order.ID]; !ok {
 		return domainorder.Order{}, domainorder.ErrNotFound
 	}
-
 	r.byID[order.ID] = order
 	return order, nil
 }
+
+func (r *testRepository) orders() map[int64]domainorder.Order {
+	if r.byID == nil {
+		r.byID = make(map[int64]domainorder.Order)
+	}
+	return r.byID
+}
+
+var _ domainorder.Repository = (*testRepository)(nil)

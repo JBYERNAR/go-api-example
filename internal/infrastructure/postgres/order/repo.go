@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	domainorder "github.com/JBYERNAR/go-clean-architecture-example/internal/domain/order"
@@ -26,6 +27,10 @@ type orderRow struct {
 }
 
 func New(db *sql.DB) domainorder.Repository {
+	if db == nil {
+		panic("postgres order repository: nil db")
+	}
+
 	return &repository{db: db}
 }
 
@@ -36,10 +41,8 @@ func (r *repository) GetByID(ctx context.Context, id int64) (domainorder.Order, 
 		WHERE id = $1
 	`
 
-	row := r.db.QueryRowContext(ctx, query, id)
-
 	var record orderRow
-	if err := row.Scan(
+	if err := r.db.QueryRowContext(ctx, query, id).Scan(
 		&record.ID,
 		&record.ClientName,
 		&record.Phone,
@@ -59,20 +62,15 @@ func (r *repository) GetByID(ctx context.Context, id int64) (domainorder.Order, 
 }
 
 func (r *repository) List(ctx context.Context, filter domainorder.ListFilter) ([]domainorder.Order, error) {
-	const query = `
-		SELECT id, client_name, phone, address, status, price, created_at, updated_at
-		FROM orders
-		ORDER BY id
-		LIMIT $1 OFFSET $2
-	`
+	query, args := buildListQuery(filter)
 
-	rows, err := r.db.QueryContext(ctx, query, filter.Limit, filter.Offset)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("postgres list orders: %w", err)
 	}
 	defer rows.Close()
 
-	orders := make([]domainorder.Order, 0, filter.Limit)
+	orders := make([]domainorder.Order, 0)
 	for rows.Next() {
 		var record orderRow
 		if err := rows.Scan(
@@ -104,7 +102,8 @@ func (r *repository) Create(ctx context.Context, order domainorder.Order) (domai
 		RETURNING id, client_name, phone, address, status, price, created_at, updated_at
 	`
 
-	row := r.db.QueryRowContext(
+	var record orderRow
+	if err := r.db.QueryRowContext(
 		ctx,
 		query,
 		order.ClientName,
@@ -114,10 +113,7 @@ func (r *repository) Create(ctx context.Context, order domainorder.Order) (domai
 		order.Price,
 		order.CreatedAt,
 		order.UpdatedAt,
-	)
-
-	var record orderRow
-	if err := row.Scan(
+	).Scan(
 		&record.ID,
 		&record.ClientName,
 		&record.Phone,
@@ -146,7 +142,8 @@ func (r *repository) Update(ctx context.Context, order domainorder.Order) (domai
 		RETURNING id, client_name, phone, address, status, price, created_at, updated_at
 	`
 
-	row := r.db.QueryRowContext(
+	var record orderRow
+	if err := r.db.QueryRowContext(
 		ctx,
 		query,
 		order.ID,
@@ -156,10 +153,7 @@ func (r *repository) Update(ctx context.Context, order domainorder.Order) (domai
 		string(order.Status),
 		order.Price,
 		order.UpdatedAt,
-	)
-
-	var record orderRow
-	if err := row.Scan(
+	).Scan(
 		&record.ID,
 		&record.ClientName,
 		&record.Phone,
@@ -176,6 +170,42 @@ func (r *repository) Update(ctx context.Context, order domainorder.Order) (domai
 	}
 
 	return record.toDomain(), nil
+}
+
+func buildListQuery(filter domainorder.ListFilter) (string, []any) {
+	base := `
+		SELECT id, client_name, phone, address, status, price, created_at, updated_at
+		FROM orders
+	`
+
+	conditions := make([]string, 0, 2)
+	args := make([]any, 0, 4)
+
+	if filter.Status != nil {
+		args = append(args, string(*filter.Status))
+		conditions = append(conditions, fmt.Sprintf("status = $%d", len(args)))
+	}
+	if filter.UpdatedBefore != nil {
+		args = append(args, *filter.UpdatedBefore)
+		conditions = append(conditions, fmt.Sprintf("updated_at < $%d", len(args)))
+	}
+
+	query := strings.TrimSpace(base)
+	if len(conditions) > 0 {
+		query += "\nWHERE " + strings.Join(conditions, " AND ")
+	}
+	query += "\nORDER BY id"
+
+	if filter.Limit > 0 {
+		args = append(args, filter.Limit)
+		query += fmt.Sprintf("\nLIMIT $%d", len(args))
+	}
+	if filter.Offset > 0 {
+		args = append(args, filter.Offset)
+		query += fmt.Sprintf("\nOFFSET $%d", len(args))
+	}
+
+	return query, args
 }
 
 func (r orderRow) toDomain() domainorder.Order {
